@@ -51,6 +51,16 @@ EXTRA_QT_MODULES="waylandcompositor" \
     -e zbq -d lol.zbq.ZBQ.desktop -i lol.zbq.ZBQ.png --plugin qt
 # Nothing in the app uses Qt SQL or network-information plugins.
 rm -rf AppDir/usr/plugins/sqldrivers AppDir/usr/plugins/networkinformation
+# NSS's own modules. linuxdeploy bundles what Qt WebEngine links (libnss3, libnssutil3, ...) but not what
+# NSS dlopens at start: the soft token and freebl. NSS then took the host's, and a host NSS newer than this
+# image's (Fedora 45, Arch: libsoftokn3 needs NSSUTIL_3.108, the bundled libnssutil3 stops at 3.94) failed
+# to load, which Chromium answers with a fatal abort the moment a web view starts: the lyrics view and
+# Immersive Mode crashed (GitHub #8). The image's own modules sit beside libnss3, where NSS looks first.
+nssdir=/usr/lib/x86_64-linux-gnu/nss
+for m in libsoftokn3.so libsoftokn3.chk libfreeblpriv3.so libfreeblpriv3.chk libnssdbm3.so libnssdbm3.chk; do
+  install -m644 "$nssdir/$m" AppDir/usr/lib/
+done
+test -f AppDir/usr/lib/libnss3.so && test -f AppDir/usr/lib/libnssutil3.so
 for size in 16 24 32 48 64 128 256 512; do
   install -Dm644 "/src/packaging/icons/zbq/${size}x${size}.png" \
     "AppDir/usr/share/icons/hicolor/${size}x${size}/apps/lol.zbq.ZBQ.png"
@@ -67,6 +77,8 @@ find /qt/sbom -maxdepth 1 -name '*.spdx' ! -name '*.source.spdx' -exec cp {} "$l
 test -f "$lic/qt-sbom/qtwebengine-chromium-webengine-6.9.3.spdx"
 
 test -x AppDir/usr/bin/zbq
+test -f AppDir/usr/lib/libsoftokn3.so
+test -f AppDir/usr/lib/libfreeblpriv3.so
 test -f AppDir/usr/bin/qt.conf
 test -f AppDir/usr/plugins/platforms/libqxcb.so
 test -f AppDir/usr/plugins/platforms/libqwayland-generic.so

@@ -561,7 +561,15 @@ async fn push_discord_current(
     ) {
         return;
     }
-    let pb = runtime.core().get_playback_state();
+    // While the official player owns the track, its clock is the truth: the native
+    // player is stopped then, and its state froze the presence on the first track.
+    let (is_playing, position_secs) = match crate::qobuz_playback::audible() {
+        Some((id, ms, playing)) if id == track.id => (playing, ms as f64 / 1000.0),
+        _ => {
+            let pb = runtime.core().get_playback_state();
+            (pb.is_playing, pb.position as f64)
+        }
+    };
     let title = match track.version.as_deref().filter(|v| !v.is_empty()) {
         Some(version) => format!("{} ({version})", track.title),
         None => track.title.clone(),
@@ -581,8 +589,8 @@ async fn push_discord_current(
         title,
         artist: track.artist.clone(),
         album: track.album.clone(),
-        is_playing: pb.is_playing,
-        current_time: pb.position as f64,
+        is_playing,
+        current_time: position_secs,
         duration: track.duration_secs as f64,
         cover_url,
     };
@@ -972,6 +980,33 @@ fn integration_snapshot_matches(
 /// reach `min(50% of duration, 240s)`. No lease is held during the long wait;
 /// each observation is re-admitted with the token captured before the queue
 /// snapshot, and the irreversible send keeps that exact permit alive.
+/// What is being heard, for the scrobble timer: the official player's track while it
+/// owns playback (Qobuz in Firefox or Qt WebEngine, with the native player stopped),
+/// else the native player's own event. Reading only the native event dropped every
+/// Qobuz scrobble there: its track id never matched the edge.
+struct Heard {
+    track_id: u64,
+    position_secs: u64,
+    is_playing: bool,
+}
+
+fn heard(rt: &Arc<AppRuntime<LoggingAdapter>>) -> Heard {
+    heard_from(crate::qobuz_playback::audible(), || {
+        let ev = rt.core().player().get_playback_event();
+        (ev.track_id, ev.position, ev.is_playing)
+    })
+}
+
+fn heard_from(official: Option<(u64, u64, bool)>, native: impl FnOnce() -> (u64, u64, bool)) -> Heard {
+    match official {
+        Some((track_id, position_ms, is_playing)) => Heard { track_id, position_secs: position_ms / 1000, is_playing },
+        None => {
+            let (track_id, position_secs, is_playing) = native();
+            Heard { track_id, position_secs, is_playing }
+        }
+    }
+}
+
 fn spawn_scrobble(
     meta: ScrobbleMeta,
     cfg: ScrobblerSettings,
@@ -988,7 +1023,7 @@ fn spawn_scrobble(
         let Some(initial_owner_action) = begin_owner_action_exact(owner_token).await else {
             return;
         };
-        let initial_event = rt.core().player().get_playback_event();
+        let initial_event = heard(&rt);
         if !integration_snapshot_matches(
             Some(expected_track_id),
             Some(expected_generation),
@@ -1000,7 +1035,7 @@ fn spawn_scrobble(
         // Now-playing is never queued. It may use the independent network in
         // manual-offline immediate mode or an opted-in logged-out session.
         if current_scrobble_policy(&cfg).await.action == ScrobbleAction::SendNow {
-            let current_event = rt.core().player().get_playback_event();
+            let current_event = heard(&rt);
             if integration_snapshot_matches(
                 Some(expected_track_id),
                 Some(expected_generation),
@@ -1033,7 +1068,7 @@ fn spawn_scrobble(
             let Some(threshold_owner_action) = begin_owner_action_exact(owner_token).await else {
                 return;
             };
-            let ev = rt.core().player().get_playback_event();
+            let ev = heard(&rt);
             if !integration_snapshot_matches(
                 Some(expected_track_id),
                 Some(expected_generation),
@@ -1046,7 +1081,7 @@ fn spawn_scrobble(
                 );
                 return;
             }
-            if ev.is_playing && ev.position >= wait {
+            if ev.is_playing && ev.position_secs >= wait {
                 // Keep the exact permit through policy revalidation and the
                 // irreversible external send/queue operation.
                 send_scrobble(&meta, started_at).await;
@@ -1476,6 +1511,14 @@ async fn flush_listenbrainz_queue() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heard_prefers_the_official_player_while_it_owns_the_track() {
+        let h = heard_from(Some((7, 125_400, true)), || panic!("the native event must not be read"));
+        assert_eq!((h.track_id, h.position_secs, h.is_playing), (7, 125, true));
+        let h = heard_from(None, || (9, 42, false));
+        assert_eq!((h.track_id, h.position_secs, h.is_playing), (9, 42, false));
+    }
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     fn unique_store_dir(name: &str) -> std::path::PathBuf {

@@ -3884,6 +3884,10 @@ pub fn start_poll_loop(runtime: Arc<AppRuntime<LoggingAdapter>>) {
         // still owes owner-only edges/integrations from its fresh snapshot.
         let mut last_owner_token: Option<OwnerActionToken> = None;
         let mut was_playing = false;
+        // The same two edges for a track the official player owns (Qobuz in Firefox or
+        // Qt WebEngine), whose branch below never reaches the native edge blocks.
+        let mut engine_last_track_id: u64 = 0;
+        let mut engine_was_playing = false;
         // Idle L1 trim: the in-memory audio cache (400 MB budget) keeps every
         // track played until another evicts it, so an app left idle after a
         // listening session sat ~200-400 MB above its baseline (measured
@@ -4034,6 +4038,35 @@ pub fn start_poll_loop(runtime: Arc<AppRuntime<LoggingAdapter>>) {
                 if let Some(muted) = engine.muted {
                     crate::now_playing::set_muted(muted);
                 }
+                // Track and play/pause edges. The native branch below owns them (scrobble
+                // now-playing + the delayed scrobble, Discord, Recently Played, tray, OS
+                // media controls) and never runs while the official player owns the track,
+                // so Discord kept the first Qobuz track for hours and nothing scrobbled.
+                // A track counts once it is heard; a start still loading is not a listen.
+                if engine.playing && engine.track_id != engine_last_track_id {
+                    engine_last_track_id = engine.track_id;
+                    if let Some(owner) = begin_owner_action() {
+                        crate::integrations_qt::on_track_change_edge(&runtime, owner.token(), engine.track_id);
+                        if !crate::local_ephemeral::is_ephemeral_id(engine.track_id as i64) {
+                            if let Some(track) = runtime.core().get_queue_state().await.current_track {
+                                if track.id == engine.track_id {
+                                    crate::recently_qt::record_queue_track(&track);
+                                    crate::home_qt::note_recent_store_changed();
+                                }
+                            }
+                        }
+                    }
+                }
+                if engine.playing != engine_was_playing {
+                    engine_was_playing = engine.playing;
+                    if let Some(t) = crate::tray_qt::handle() {
+                        t.set_playing(engine.playing);
+                    }
+                    crate::media_controls_qt::push_playback_state(engine.playing, engine.position_ms / 1000);
+                    if let Some(owner) = begin_owner_action() {
+                        crate::integrations_qt::discord_push_observed(&runtime, owner.token(), engine.track_id);
+                    }
+                }
                 // Gapless into the next Qobuz track (Firefox stream): the checks the
                 // native gapless request below makes, then the successor is queued
                 // behind this track in the same stream.
@@ -4075,6 +4108,9 @@ pub fn start_poll_loop(runtime: Arc<AppRuntime<LoggingAdapter>>) {
                 }
                 continue;
             }
+            // Re-arm the official player's edges for its next run.
+            engine_last_track_id = 0;
+            engine_was_playing = false;
 
             // CAST: the cast service runs its own 1 s poll and the local player is
             // stopped, so this path would push position 0 / not-playing every

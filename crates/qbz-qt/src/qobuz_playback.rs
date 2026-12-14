@@ -90,6 +90,18 @@ pub fn lyrics_clock() -> Option<(f64, bool)> {
     Some((state.position_ms as f64, state.playing))
 }
 
+/// What the official player is making heard while it owns playback: the track, its
+/// position (ms) and whether it is playing (`None` otherwise). The native player sits
+/// stopped then, so scrobbling and Discord read this instead of its playback event.
+pub fn audible() -> Option<(u64, u64, bool)> {
+    let active = ACTIVE.load(Ordering::SeqCst);
+    if active == 0 {
+        return None;
+    }
+    let (ms, playing) = lyrics_clock()?;
+    Some((active, ms.max(0.0) as u64, playing))
+}
+
 /// Start `track_id` in the official player, `start_secs` into it. If the player
 /// cannot take it yet, it becomes the pending start (see the module docs).
 pub async fn start(
